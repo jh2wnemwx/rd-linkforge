@@ -99,15 +99,17 @@ n is the number of stored items, L the length of the word or prefix, k the numbe
 | LRU | `Get` | O(1) | O(n) |
 | LRU | `Put` | O(1) | O(n) |
 | trie | `Insert` | O(L) | O(L) |
-| trie | `WithPrefix` | O(L + k) | O(L + k·m) |
+| trie | `WithPrefix` | O(L + k) | O(n) |
 | topk | `Add` | O(log N) | O(log N) |
 | topk | `Result` | O(N log N) | O(N log N) |
 
 `LRU.Get` moves the entry it finds to the front, and it is still O(1) because neither step searches or shifts anything. The map takes the key straight to its element in the list, and the doubly linked list (`container/list`) moves that element to the front by relinking a few pointers, however long the list is. The O(n) worst case comes only from the map, when every key lands in the same hash bucket.
 
 Notes on the other rows:
-- A trie operation never depends on n, only on the length of the word. Each node has 256 child slots (one per byte value), so `WithPrefix` scans 256 slots per visited node. That is a constant factor, not a term in the bound.
-- The trie never keeps a branch that leads to no word. So `WithPrefix` visits at most the nodes of the k words it returns, and m ≤ 32 because aliases are at most 32 characters.
+- `Insert` never depends on n, only on the length of the word.
+- The trie never keeps a branch that leads to no word, so `WithPrefix` visits at most the nodes of the k words it returns. Its exact cost is O(L + k·m): proportional to the output, not to the size of the trie.
+- The `WithPrefix` worst case is k = n, when every stored word matches (an empty prefix, or one shared by all words, with no limit). With L ≤ 32 and m ≤ 32, because aliases are at most 32 characters, O(L + k·m) becomes O(32 + 32n) = O(n). The 32-character cap comes from alias validation, not from the trie itself. For words of unbounded length, the bound is O(total characters stored).
+- Each node has 256 child slots (one per byte value), so `WithPrefix` scans 256 slots per visited node. That is a constant factor, not a term in the bound.
 - `Add` is O(1) when the new item doesn't beat the worst one kept, which is the common case once the heap is full.
 
 ## Benchmarks
