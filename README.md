@@ -109,7 +109,8 @@ Notes on the other rows:
 - `Insert` never depends on n, only on the length of the word.
 - The trie never keeps a branch that leads to no word, so `WithPrefix` visits at most the nodes of the k words it returns. Its exact cost is O(L + k·m): proportional to the output, not to the size of the trie.
 - The `WithPrefix` worst case is k = n, when every stored word matches (an empty prefix, or one shared by all words, with no limit). With L ≤ 32 and m ≤ 32, because aliases are at most 32 characters, O(L + k·m) becomes O(32 + 32n) = O(n). The 32-character cap comes from alias validation, not from the trie itself. For words of unbounded length, the bound is O(total characters stored).
-- Each node has 256 child slots (one per byte value), so `WithPrefix` scans 256 slots per visited node. That is a constant factor, not a term in the bound.
+- Each node keeps its children in a slice sorted by byte, so `Insert` and the prefix walk find a child by binary search, and `WithPrefix` reads children in order without sorting. A node has at most 256 children (one per byte value), so the binary search and the slice insert are constant factors, not terms in the bound.
+- Array or sorted slice: an earlier version gave every node a 256-slot array of child pointers, so every node took 2 KB however many children it had. 10 000 six-character words (41 333 nodes) took about 95 MB of heap with the array and about 2 MB with the sorted slice. The expected trade-off of memory against speed did not show up: the slice made `WithPrefix` 15–25× faster as well, because the walk visits only the children that exist instead of scanning 256 slots per node. The array's only remaining advantage is finding one child by a single index instead of a binary search of at most 8 comparisons. That cost falls on `Insert` and on the walk down the prefix, which are not benchmarked here.
 - `Add` is O(1) when the new item doesn't beat the worst one kept, which is the common case once the heap is full.
 
 ## Benchmarks
@@ -122,24 +123,24 @@ goos: darwin
 goarch: arm64
 pkg: github.com/skskuzan/rd-linkforge/pkg/cache
 cpu: Apple M3 Max
-BenchmarkLRUGetHit-16    	60614986	        18.54 ns/op	       0 B/op	       0 allocs/op
+BenchmarkLRUGetHit-16    	86168084	        14.10 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/skskuzan/rd-linkforge/pkg/cache	1.750s
+ok  	github.com/skskuzan/rd-linkforge/pkg/cache	1.594s
 PASS
-ok  	github.com/skskuzan/rd-linkforge/pkg/shortid	0.412s
+ok  	github.com/skskuzan/rd-linkforge/pkg/shortid	0.388s
 PASS
-ok  	github.com/skskuzan/rd-linkforge/pkg/topk	0.422s
+ok  	github.com/skskuzan/rd-linkforge/pkg/topk	0.382s
 goos: darwin
 goarch: arm64
 pkg: github.com/skskuzan/rd-linkforge/pkg/trie
 cpu: Apple M3 Max
-BenchmarkWithPrefix/limit=10-16         	  188436	      6405 ns/op	        10.00 words/op	     576 B/op	      15 allocs/op
-BenchmarkWithPrefix/all-16              	    5829	    204173 ns/op	       277.0 words/op	   11544 B/op	     286 allocs/op
+BenchmarkWithPrefix/limit=10-16         	 2744392	       426.7 ns/op	        10.00 words/op	     576 B/op	      15 allocs/op
+BenchmarkWithPrefix/all-16              	  145795	      8208 ns/op	       277.0 words/op	   11544 B/op	     286 allocs/op
 PASS
-ok  	github.com/skskuzan/rd-linkforge/pkg/trie	2.855s
+ok  	github.com/skskuzan/rd-linkforge/pkg/trie	2.761s
 ```
 
-A cache hit makes no allocations at all, so the redirect hot path adds no work for the garbage collector. `WithPrefix` on 10 000 words makes about one allocation per word it returns (each result string) plus a few for growing the result slice, so capping it at 10 results makes it about 30× faster than returning all 277 matches.
+A cache hit makes no allocations at all, so the redirect hot path adds no work for the garbage collector. `WithPrefix` on 10 000 words makes about one allocation per word it returns (each result string) plus a few for growing the result slice, so capping it at 10 results makes it about 19× faster than returning all 277 matches.
 
 ## Layout
 
