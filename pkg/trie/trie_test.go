@@ -81,8 +81,8 @@ func TestDelete(t *testing.T) {
 func TestDeletePrunesNodes(t *testing.T) {
 	tr := newTrie(t, "abc")
 	tr.Delete("abc")
-	if tr.root.count != 0 {
-		t.Errorf("root still has %d children after deleting the only word", tr.root.count)
+	if len(tr.root.children) != 0 {
+		t.Errorf("root still has %d children after deleting the only word", len(tr.root.children))
 	}
 	if got := tr.WithPrefix("", 0); len(got) != 0 {
 		t.Errorf("WithPrefix(\"\") = %v, want empty", got)

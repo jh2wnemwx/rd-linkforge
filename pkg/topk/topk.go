@@ -11,7 +11,7 @@ import (
 // ErrInvalidN is returned by New for an n of zero or less.
 var ErrInvalidN = errors.New("topk: n must be positive")
 
-// Item is a key with its count.
+// Item is a key with its count. It is not safe for concurrent use.
 type Item struct {
 	Key   string
 	Count int64
@@ -40,7 +40,7 @@ func (h *minHeap) Pop() any {
 	return last
 }
 
-// TopK keeps the n best items offered to it.
+// TopK keeps the n best items offered to it. It is not safe for concurrent use.
 type TopK struct {
 	n    int
 	heap minHeap

@@ -6,8 +6,12 @@ import (
 	"sync"
 )
 
+// ErrInvalidCapacity is returned by NewLRU for a capacity of zero or less.
 var ErrInvalidCapacity = errors.New("cache: capacity must be positive")
 
+// LRU is a fixed-capacity least-recently-used cache: when it is full, Put
+// evicts the entry that was used the longest time ago. It is safe for
+// concurrent use.
 type LRU[K comparable, V any] struct {
 	mu       sync.Mutex
 	capacity int
@@ -35,6 +39,7 @@ func NewLRU[K comparable, V any](capacity int) (*LRU[K, V], error) {
 	}, nil
 }
 
+// Get returns the value for key and marks it as the most recently used.
 func (c *LRU[K, V]) Get(key K) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -49,6 +54,8 @@ func (c *LRU[K, V]) Get(key K) (V, bool) {
 	return e.Value.(*entry[K, V]).value, true
 }
 
+// Put stores value under key and marks it as the most recently used. When the
+// cache is full and key is new, the least recently used entry is evicted.
 func (c *LRU[K, V]) Put(key K, value V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -68,6 +75,7 @@ func (c *LRU[K, V]) Put(key K, value V) {
 	c.items[key] = c.order.PushFront(&entry[K, V]{key: key, value: value})
 }
 
+// Delete removes key. It does nothing when key is not there.
 func (c *LRU[K, V]) Delete(key K) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,6 +86,7 @@ func (c *LRU[K, V]) Delete(key K) {
 	}
 }
 
+// Len returns the number of entries.
 func (c *LRU[K, V]) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
