@@ -2,17 +2,42 @@
 // autocomplete aliases.
 package trie
 
+import "slices"
+
 // Trie holds a set of non-empty words. The zero value is not usable; call New.
+// It is not safe for concurrent use.
 type Trie struct {
 	root *node
 }
 
-// node is one byte position. Children are kept in a 256-slot array so that a
-// walk in index order visits words in ascending byte order without sorting.
+// node is one byte position. Its children are kept sorted by byte, so a walk
+// in slice order visits words in ascending byte order without sorting, and a
+// node pays only for the children it has.
 type node struct {
-	children [256]*node
-	count    int  // number of children that are not nil
+	children []edge
 	word     bool // a word ends here
+}
+
+// edge leads from a node to its child for byte b.
+type edge struct {
+	b    byte
+	next *node
+}
+
+// search returns the index of the child for b, or the index where it would be
+// inserted, and whether it is there.
+func (n *node) search(b byte) (int, bool) {
+	return slices.BinarySearchFunc(n.children, b, func(e edge, b byte) int {
+		return int(e.b) - int(b)
+	})
+}
+
+// child returns the child for b, or nil.
+func (n *node) child(b byte) *node {
+	if i, ok := n.search(b); ok {
+		return n.children[i].next
+	}
+	return nil
 }
 
 // New returns an empty trie.
@@ -28,12 +53,11 @@ func (t *Trie) Insert(word string) bool {
 	}
 	n := t.root
 	for i := 0; i < len(word); i++ {
-		b := word[i]
-		if n.children[b] == nil {
-			n.children[b] = &node{}
-			n.count++
+		j, ok := n.search(word[i])
+		if !ok {
+			n.children = slices.Insert(n.children, j, edge{b: word[i], next: &node{}})
 		}
-		n = n.children[b]
+		n = n.children[j].next
 	}
 	if n.word {
 		return false
@@ -63,7 +87,7 @@ func (t *Trie) Delete(word string) bool {
 	n := t.root
 	path = append(path, n)
 	for i := 0; i < len(word); i++ {
-		n = n.children[word[i]]
+		n = n.child(word[i])
 		if n == nil {
 			return false
 		}
@@ -76,12 +100,12 @@ func (t *Trie) Delete(word string) bool {
 
 	for i := len(word); i > 0; i-- {
 		child := path[i]
-		if child.word || child.count > 0 {
+		if child.word || len(child.children) > 0 {
 			break
 		}
 		parent := path[i-1]
-		parent.children[word[i-1]] = nil
-		parent.count--
+		j, _ := parent.search(word[i-1])
+		parent.children = slices.Delete(parent.children, j, j+1)
 	}
 	return true
 }
@@ -104,12 +128,9 @@ func (t *Trie) WithPrefix(prefix string, limit int) []string {
 				return false
 			}
 		}
-		for b, child := range n.children {
-			if child == nil {
-				continue
-			}
-			buf = append(buf, byte(b))
-			more := walk(child)
+		for _, e := range n.children {
+			buf = append(buf, e.b)
+			more := walk(e.next)
 			buf = buf[:len(buf)-1]
 			if !more {
 				return false
@@ -125,7 +146,7 @@ func (t *Trie) WithPrefix(prefix string, limit int) []string {
 func (t *Trie) find(s string) *node {
 	n := t.root
 	for i := 0; i < len(s) && n != nil; i++ {
-		n = n.children[s[i]]
+		n = n.child(s[i])
 	}
 	return n
 }
