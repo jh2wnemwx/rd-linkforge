@@ -29,8 +29,48 @@ type Counters struct {
 
 var (
 	_ Aggregator = (*Counters)(nil)
+	_ BatchSink  = (*Counters)(nil)
 )
 
+// Add counts the clicks of batch and returns when the owner goroutine has
+// taken them. Clicks with an empty Code are ignored. After Close it does
+// nothing.
+func (c *Counters) Add(batch []Click) {
+	// Summing here, in the caller's goroutine, keeps the owner's work short
+	// and means the owner never reads batch, which the caller may reuse.
+	delta := make(map[string]map[int64]int64)
+	for _, click := range batch {
+		if click.Code == "" {
+			continue
+		}
+		hours := delta[click.Code]
+		if hours == nil {
+			hours = make(map[int64]int64)
+			delta[click.Code] = hours
+		}
+		hours[hourStart(click.At)]++
+	}
+	if len(delta) == 0 {
+		return
+	}
+
+	op := func(state counts) {
+		for code, hours := range delta {
+			own := state[code]
+			if own == nil {
+				own = make(map[int64]int64)
+				state[code] = own
+			}
+			for h, n := range hours {
+				own[h] += n
+			}
+		}
+	}
+	select {
+	case c.ops <- op:
+	case <-c.done:
+	}
+}
 
 // Series returns the clicks of code in w, per hour or per UTC day, in
 // ascending order of Start. Buckets without clicks are left out.
