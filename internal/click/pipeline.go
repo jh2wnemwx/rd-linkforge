@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/jh2wnemwx/rd-linkforge/internal/observability"
 )
 
 // Metrics is what the pipeline reports about itself; observability.Metrics
@@ -123,7 +125,7 @@ func NewPipeline(store Store, opts ...PipelineOption) *Pipeline {
 		workers:       runtime.GOMAXPROCS(0),
 		batchSize:     defaultBatchSize,
 		flushInterval: defaultFlushInterval,
-		metrics:       noopMetrics{},
+		metrics:       observability.NoopMetrics{},
 		ctx:           ctx,
 		cancel:        cancel,
 		done:          make(chan struct{}),
@@ -254,9 +256,3 @@ func (p *Pipeline) flush(batch []Click) {
 		p.sink.Add(batch)
 	}
 }
-
-type noopMetrics struct{}
-
-func (noopMetrics) ObserveClickDropped() {}
-
-func (noopMetrics) SetQueueDepth(int) {}
