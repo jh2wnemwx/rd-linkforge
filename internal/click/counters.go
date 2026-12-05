@@ -133,4 +133,59 @@ func (c *Counters) Close() {
 	c.once.Do(func() { close(c.done) })
 	<-c.stopped
 }
+func (state counts) series(code string, w Window, g Granularity) []Bucket {
+	sums := make(map[int64]int64)
+	for h, n := range state[code] {
+		if !inWindow(h, w) {
+			continue
+		}
+		if g == GranularityDay {
+			h = time.Unix(h, 0).UTC().Truncate(24 * time.Hour).Unix()
+		}
+		sums[h] += n
+	}
 
+	out := make([]Bucket, 0, len(sums))
+	for start, n := range sums {
+		out = append(out, Bucket{Start: time.Unix(start, 0).UTC(), Clicks: n})
+	}
+	slices.SortFunc(out, func(a, b Bucket) int { return a.Start.Compare(b.Start) })
+	return out
+}
+
+func (state counts) top(w Window, n int) []Total {
+	best, err := topk.New(n)
+	if err != nil {
+		// Top has already rejected n < 1, the only way New fails.
+		return nil
+	}
+	for code, hours := range state {
+		var sum int64
+		for h, clicks := range hours {
+			if inWindow(h, w) {
+				sum += clicks
+			}
+		}
+		if sum > 0 {
+			best.Add(code, sum)
+		}
+	}
+
+	items := best.Result()
+	out := make([]Total, len(items))
+	for i, it := range items {
+		out[i] = Total{Code: it.Key, Clicks: it.Count}
+	}
+	return out
+}
+
+// hourStart returns the Unix second at which the UTC hour of t starts.
+func hourStart(t time.Time) int64 {
+	return t.UTC().Truncate(time.Hour).Unix()
+}
+
+// inWindow selects an hour bucket by its start: From <= start < To.
+func inWindow(start int64, w Window) bool {
+	t := time.Unix(start, 0)
+	return !t.Before(w.From) && t.Before(w.To)
+}
