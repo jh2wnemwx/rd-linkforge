@@ -32,6 +32,33 @@ var (
 	_ BatchSink  = (*Counters)(nil)
 )
 
+// counts maps a code to the Unix second of each hour bucket's start and the
+// clicks in it. Only the owner goroutine touches it.
+type counts map[string]map[int64]int64
+
+// NewCounters starts the owner goroutine. Call Close to stop it.
+func NewCounters() *Counters {
+	c := &Counters{
+		ops:     make(chan func(counts)),
+		done:    make(chan struct{}),
+		stopped: make(chan struct{}),
+	}
+	go c.run(counts{})
+	return c
+}
+
+func (c *Counters) run(state counts) {
+	defer close(c.stopped)
+	for {
+		select {
+		case op := <-c.ops:
+			op(state)
+		case <-c.done:
+			return
+		}
+	}
+}
+
 // Add counts the clicks of batch and returns when the owner goroutine has
 // taken them. Clicks with an empty Code are ignored. After Close it does
 // nothing.
