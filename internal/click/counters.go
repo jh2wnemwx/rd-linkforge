@@ -127,3 +127,10 @@ func (c *Counters) Top(ctx context.Context, w Window, n int) ([]Total, error) {
 	})
 }
 
+// Close stops the owner goroutine and waits for it to end. It may be called
+// more than once and at the same time as the other methods.
+func (c *Counters) Close() {
+	c.once.Do(func() { close(c.done) })
+	<-c.stopped
+}
+
