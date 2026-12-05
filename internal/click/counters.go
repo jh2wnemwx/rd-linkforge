@@ -133,6 +133,38 @@ func (c *Counters) Close() {
 	c.once.Do(func() { close(c.done) })
 	<-c.stopped
 }
+
+// query runs f in the owner goroutine and returns its result. The reply
+// channel has room for one value, so the owner never waits for a caller that
+// gave up.
+func query[T any](ctx context.Context, c *Counters, f func(counts) T) (T, error) {
+	var zero T
+	select {
+	case <-c.done:
+		return zero, ErrClosed
+	default:
+	}
+
+	reply := make(chan T, 1)
+	op := func(state counts) { reply <- f(state) }
+	select {
+	case c.ops <- op:
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-c.done:
+		return zero, ErrClosed
+	}
+
+	select {
+	case v := <-reply:
+		return v, nil
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-c.done:
+		return zero, ErrClosed
+	}
+}
+
 func (state counts) series(code string, w Window, g Granularity) []Bucket {
 	sums := make(map[int64]int64)
 	for h, n := range state[code] {
