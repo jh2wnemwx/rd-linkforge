@@ -244,10 +244,17 @@ func TestUsageErrors(t *testing.T) {
 }
 
 func TestHelp(t *testing.T) {
-	for _, args := range [][]string{{"help"}, {"-h"}, {"import", "-h"}} {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"import", "-h"}, {"resolve", "-h"}} {
 		r := runWith(t, context.Background(), nil, args...)
 		if r.code != exitOK || r.stdout != "" || !strings.Contains(r.stderr, "usage:") {
 			t.Errorf("%v: %+v", args, r)
+		}
+	}
+
+	r := runWith(t, context.Background(), nil, "help")
+	for _, cmd := range []string{"import", "export", "config", "resolve [-addr HOST:PORT] CODE", "version"} {
+		if !strings.Contains(r.stderr, "\n  "+cmd) {
+			t.Errorf("the usage message does not list %q:\n%s", cmd, r.stderr)
 		}
 	}
 }
