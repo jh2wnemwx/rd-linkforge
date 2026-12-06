@@ -1,52 +1,138 @@
-// Command linkforged is the Linkforge service binary.
+// Command linkforged is the Linkforge service. For now it serves the links of
+// a database file written by "linkctl import" over the TCP resolver.
 package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/jh2wnemwx/rd-linkforge/internal/config"
 	"github.com/jh2wnemwx/rd-linkforge/internal/link"
+	"github.com/jh2wnemwx/rd-linkforge/internal/linkio"
 	"github.com/jh2wnemwx/rd-linkforge/internal/store"
+	"github.com/jh2wnemwx/rd-linkforge/internal/transport"
+	"github.com/jh2wnemwx/rd-linkforge/internal/transport/tcp"
+	"github.com/skskuzan/rd-linkforge/pkg/cache"
 )
 
-// version is overwritten at build time with -ldflags "-X main.version=...".
-// var version = "dev"
+// Exit codes.
+const (
+	exitOK      = 0 // stopped cleanly
+	exitFailure = 1 // could not start, or could not stop in time
+	exitUsage   = 2 // used wrongly
+)
+
+// shutdownTimeout is how long the listeners get to finish their work after a
+// stop signal.
+const shutdownTimeout = 15 * time.Second
+
+const usage = "usage: linkforged -db FILE\n"
 
 func main() {
-	args := os.Args[1:]
-	ctx := context.Background()
-	owner := "demo"
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.LookupEnv, os.Stderr)
+	stop()
+	os.Exit(code)
+}
 
-	s := store.New()
-	svc := link.NewService(s)
-
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	for _, v := range args {
-		if v == "" {
-			continue
+// run starts the service, serves until ctx ends and returns the exit code.
+func run(ctx context.Context, args []string, env func(string) (string, bool), stderr io.Writer) int {
+	flags := flag.NewFlagSet("linkforged", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprint(stderr, usage)
+		flags.PrintDefaults()
+	}
+	db := flags.String("db", "", "database file (JSON Lines) written by linkctl import (required)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
 		}
-
-		req := link.ShortenRequest{
-			Target:  v,
-			OwnerID: owner,
-		}
-
-		_, err := svc.Shorten(ctx, req)
-		if err != nil {
-			logger.Error("couldn't shorten", "ShortenRequest", req, "err", err)
-		}
+		return exitUsage // the flag package already printed the error and usage
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "linkforged: unexpected argument %q\n", flags.Arg(0))
+		flags.Usage()
+		return exitUsage
+	}
+	if *db == "" {
+		fmt.Fprintln(stderr, "linkforged: flag -db is required")
+		flags.Usage()
+		return exitUsage
 	}
 
-	links, err := svc.List(ctx, owner, link.Page{})
+	levelText, _ := env("LF_LOG_LEVEL")
+	level, err := config.ParseLevel(levelText)
 	if err != nil {
-		logger.Error("couldn't list", "owner", owner, "err", err)
+		fmt.Fprintf(stderr, "linkforged: LF_LOG_LEVEL %q: %v\n", levelText, err)
+		return exitUsage
+	}
+	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
+
+	cfg, err := config.NewEnvLoader(env).Load(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid configuration: %v\n", err)
+		return exitFailure
 	}
 
-	for _, v := range links {
-		fmt.Printf("%v\t%v\n", v.Code, v.Target)
+	st, loaded, err := loadStore(ctx, *db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitFailure
 	}
 
-	fmt.Println("\nTotal:", s.Count())
+	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
+	if err != nil {
+		fmt.Fprintf(stderr, "create cache: %v\n", err)
+		return exitFailure
+	}
+	// Only Resolve is called from here on, and it only reads the store, so
+	// the connections may share the service.
+	svc := link.NewService(st, link.WithCache(lru))
+
+	var srv transport.Server = tcp.NewServer(cfg.TCPAddr, svc, tcp.WithLogger(logger))
+	// The stop signal cancels ctx, but the commands in progress must still
+	// finish: the server cancels its Resolve calls itself when Shutdown runs
+	// out of time.
+	if err := srv.Start(context.WithoutCancel(ctx)); err != nil {
+		fmt.Fprintf(stderr, "start resolver: %v\n", err)
+		return exitFailure
+	}
+	logger.Info("resolver started", "addr", srv.Addr(), "links", loaded)
+
+	<-ctx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("resolver shutdown failed", "err", err)
+		return exitFailure
+	}
+	logger.Info("resolver stopped")
+	return exitOK
+}
+
+// loadStore reads the database file into a new store and returns how many
+// links it holds.
+func loadStore(ctx context.Context, path string) (*store.Store, int, error) {
+	links, err := linkio.LoadFile(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load database: %w", err)
+	}
+
+	st := store.New()
+	for _, l := range links {
+		if _, err := st.Create(ctx, l); err != nil {
+			return nil, 0, fmt.Errorf("restore link %d (%s): %w", l.ID, l.Code, err)
+		}
+	}
+	return st, len(links), nil
 }

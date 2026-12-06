@@ -6,12 +6,13 @@ The design is specified in the project TDD; this repository is the skeleton it d
 
 ## Current state
 
-**M1–M5 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
+**M1–M6 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
 
-- **M1–M2:** the base62 codec, the in-memory link store and the `Shortener` service (`link.Service`). `linkforged` wires them together as a small demo.
+- **M1–M2:** the base62 codec, the in-memory link store and the `Shortener` service (`link.Service`).
 - **M3:** environment configuration (`config.EnvLoader`), JSON Lines and CSV link files (`internal/linkio`) and the `linkctl` operator CLI.
-- **M4:** in `pkg/`, an LRU cache (`cache.LRU`), a trie for alias autocomplete (`trie.Trie`), a top-K heap (`topk.TopK`) and a short-code generator (`shortid.CodeGenerator`). `link.Service` can take a cache through the `WithCache` option, and `*cache.LRU[string, link.Link]` satisfies it. `linkforged` doesn't use these yet.
+- **M4:** in `pkg/`, an LRU cache (`cache.LRU`), a trie for alias autocomplete (`trie.Trie`), a top-K heap (`topk.TopK`) and a short-code generator (`shortid.CodeGenerator`). `link.Service` can take a cache through the `WithCache` option, and `*cache.LRU[string, link.Link]` satisfies it.
 - **M5:** in `internal/click`, the click pipeline (`click.Pipeline`, the `Ingester`) that stores clicks in batches from a worker pool, and the in-memory counters (`click.Counters`, the `Aggregator`) it feeds. `cache.LRU` is now safe for concurrent use. Nothing calls them yet; the tests are the only caller.
+- **M6:** the TCP resolver (`tcp.Server`, the first `transport.Server`), the service binary `linkforged` that serves a `linkctl` database through it with the LRU in front of the store, `linkctl resolve`, and a Docker image.
 
 Everything else is still a `Noop*`.
 
@@ -26,11 +27,7 @@ Each file declares exactly one interface alongside its no-op implementation, so 
 - **List** returns an owner's links, cursor-paginated (default 20, max 100 per page).
 - **Delete** removes a link, but only for its owner (`ErrForbidden` otherwise).
 
-Try it from the command line — `linkforged` shortens every URL it is given and prints the result:
-
-```bash
-go run ./cmd/linkforged https://example.com https://go.dev
-```
+`linkforged` serves the links over the TCP resolver; see [TCP resolver and Docker](#tcp-resolver-and-docker).
 
 ## linkctl
 
@@ -41,6 +38,7 @@ go run ./cmd/linkforged https://example.com https://go.dev
 | `linkctl import -in FILE -db FILE` | shortens every target in a text file (one URL per line; blank lines and `#` comments are ignored) for the owner `cli`, and adds the links to the database. A second import continues the numbering. |
 | `linkctl export -db FILE [-out FILE]` | writes the database as CSV to `-out`, or to stdout |
 | `linkctl config` | loads the configuration from the environment and checks it |
+| `linkctl resolve [-addr HOST:PORT] CODE` | asks a running resolver (default `127.0.0.1:7070`) where CODE leads and prints the target; any other answer is printed to stderr with exit code 1 |
 | `linkctl version` | prints the version |
 
 Results go to stdout; logs, errors and usage go to stderr. Exit codes: `0` success, `1` the command ran and failed (including an import that skipped a target), `2` wrong usage.
@@ -143,6 +141,29 @@ ok  	github.com/skskuzan/rd-linkforge/pkg/trie	2.761s
 
 A cache hit makes no allocations at all, so the redirect hot path adds no work for the garbage collector. `WithPrefix` on 10 000 words makes about one allocation per word it returns (each result string) plus a few for growing the result slice, so capping it at 10 results makes it about 19× faster than returning all 277 matches.
 
+## TCP resolver and Docker
+
+`linkforged -db FILE` loads a database written by `linkctl import` and answers on `LF_TCP_ADDR` (default `:7070`) with one text line per request, at most 4096 bytes:
+
+| Request | Answer |
+|---|---|
+| `PING` | `PONG` |
+| `RESOLVE <code>` | `OK <target>`, `ERR not_found` (unknown or expired) or `ERR internal` |
+| `QUIT` | the server closes the connection |
+| anything else | `ERR bad_request`; a line over 4096 bytes gets `ERR line_too_long` and is closed |
+
+```bash
+go run ./cmd/linkctl import -in urls.txt -db links.jsonl
+docker build -t linkforged .
+docker run --rm -p 7070:7070 -v "$PWD/links.jsonl:/data/links.jsonl:ro" \
+  -e LF_PG_DSN=unused -e LF_MONGO_URI=unused \
+  -e LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
+  linkforged -db /data/links.jsonl
+go run ./cmd/linkctl resolve 000001
+```
+
+`docker stop` sends SIGTERM to `linkforged`, which runs as PID 1 thanks to the exec-form `ENTRYPOINT`. The resolver stops accepting, closes idle connections at once, and lets a command in progress finish and send its answer before it closes that connection too. After 15 seconds it gives up and closes everything. It logs `resolver stopped` and exits with 0, well before Docker's 10-second kill.
+
 ## Concurrency
 
 - **Counters** are owned by one goroutine started in `NewCounters`. Nobody else touches the counts: `Add`, `Series` and `Top` send it a function over an unbuffered channel, and queries get the answer back on a reply channel with room for one value. `Close` closes a `done` channel (once) that ends the owner and unblocks every waiting caller.
@@ -154,8 +175,8 @@ A cache hit makes no allocations at all, so the redirect hot path adds no work f
 ## Layout
 
 ```
-cmd/      linkforged        service binary — for now a demo: shortens its URL args and lists them
-          linkctl           operator CLI   — import / export links, check config
+cmd/      linkforged        service binary — resolver over a linkctl db M6
+          linkctl           operator CLI   — import, export, config, resolve
 
 pkg/                        reusable libraries — a separate Go module
   shortid/  Codec           unused stub — base62 lives in internal/base62
@@ -181,8 +202,11 @@ internal/                   application code
             Verifier        token validation for middleware            M9
             UserStore       account persistence                        M7
   transport/Server          uniform listener lifecycle                 M6 / M8
+    tcp/    Server          line-protocol resolver over TCP            M6
   config/   Loader          environment-only configuration             M3
   observability/Metrics     counters and histograms                    M10
+
+Dockerfile                  multi-stage image of linkforged, non-root  M6
 ```
 
 The `pkg/` tree is a second module so that reusable libraries stay free of any dependency on application code; `go.work` ties the two together for local development.
