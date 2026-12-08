@@ -22,7 +22,8 @@ const maxAttempts = 3
 // not safe for concurrent use.
 type Service struct {
 	store  Store
-	cache  Cache // nil means no cache
+	cache  Cache         // nil means no cache
+	codes  CodeGenerator // nil means codes come from the ID counter
 	nextID uint64
 	clock  func() time.Time
 }
