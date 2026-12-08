@@ -125,14 +125,17 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 func loadStore(ctx context.Context, path string) (*store.Store, int, error) {
 	links, err := linkio.LoadFile(path)
 	if err != nil {
-		return nil, 0, fmt.Errorf("load database: %w", err)
+		// pgx's parse error quotes the DSN (with the password masked), so
+		// only the kind of failure is reported.
+		return nil, fmt.Errorf("connect to postgres: LF_PG_DSN: %w", config.ErrInvalid)
 	}
-
-	st := store.New()
-	for _, l := range links {
-		if _, err := st.Create(ctx, l); err != nil {
-			return nil, 0, fmt.Errorf("restore link %d (%s): %w", l.ID, l.Code, err)
-		}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
-	return st, len(links), nil
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return pool, nil
 }
