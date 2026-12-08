@@ -120,10 +120,10 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 	return exitOK
 }
 
-// loadStore reads the database file into a new store and returns how many
-// links it holds.
-func loadStore(ctx context.Context, path string) (*store.Store, int, error) {
-	links, err := linkio.LoadFile(path)
+// connect opens a pool to PostgreSQL, checks that it answers and applies the
+// schema. The DSN carries the password, so no message repeats it.
+func connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		// pgx's parse error quotes the DSN (with the password masked), so
 		// only the kind of failure is reported.
