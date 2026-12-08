@@ -53,6 +53,15 @@ func WithCache(c Cache) Option {
 	}
 }
 
+// WithCodeGenerator makes Shorten take generated codes from g, and leave the
+// ID to the store: a link is created with ID 0 and the store returns it with
+// the ID it assigned.
+func WithCodeGenerator(g CodeGenerator) Option {
+	return func(s *Service) {
+		s.codes = g
+	}
+}
+
 func NewService(store Store, opts ...Option) *Service {
 	s := &Service{
 		store:  store,
