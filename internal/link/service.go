@@ -11,6 +11,10 @@ import (
 	"github.com/jh2wnemwx/rd-linkforge/internal/base62"
 )
 
+// maxAttempts is how many codes Shorten tries before it gives up on a store
+// that keeps answering ErrAliasTaken.
+const maxAttempts = 3
+
 // Service is the Shortener over a Store, with an optional Cache in front of
 // it. Shorten and Delete are not safe for concurrent use. Resolve may be
 // called from several goroutines at once, as long as nobody calls Shorten or
@@ -96,8 +100,6 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 	} else {
 		l.Code = base62.EncodeWidth(s.nextID, 6)
 	}
-
-	maxAttempts := 3
 
 	for range maxAttempts {
 		link, err := s.store.Create(ctx, l)
