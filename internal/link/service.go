@@ -87,7 +87,11 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 		return Link{}, ErrEmptyOwner
 	}
 
-	l, err := New(s.nextID, req.Target)
+	id := s.nextID
+	if s.codes != nil {
+		id = 0 // the store assigns it
+	}
+	l, err := New(id, req.Target)
 	if err != nil {
 		return l, err
 	}
