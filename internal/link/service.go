@@ -126,13 +126,21 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 			} else {
 				s.nextID++
 				l.ID = s.nextID
-				l.Code = base62.EncodeWidth(s.nextID, 6)
-				continue
-			}
-		}
+				l.Code = base62.EncodeWidth(s.nextID, 6), nil
+	}
+	code, err := s.codes.Next()
+	if err != nil {
+		return "", fmt.Errorf("generate code: %w", err)
+	}
+	return code, nil
+}
 
+// useID moves the ID counter on after an ID was used. With a generator the
+// store assigns IDs, and the counter is not touched, so that Shorten stays
+// safe for concurrent use.
+func (s *Service) useID() {
+	if s.codes == nil {
 		s.nextID++
-		return link, nil
 	}
 
 	return Link{}, &AliasError{req.Alias, ErrAliasTaken}
