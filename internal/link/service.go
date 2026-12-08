@@ -112,21 +112,46 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 
 	if req.Alias != "" {
 		l.Code = req.Alias
-	} else {
-		l.Code = base62.EncodeWidth(s.nextID, 6)
+		created, err := s.store.Create(ctx, l)
+		if errors.Is(err, ErrAliasTaken) {
+			return Link{}, &AliasError{req.Alias, err}
+		}
+		if err != nil {
+			return Link{}, fmt.Errorf("unexpected store error: %w", err)
+		}
+		s.useID()
+		return created, nil
 	}
 
 	for range maxAttempts {
-		link, err := s.store.Create(ctx, l)
+		code, err := s.nextCode()
 		if err != nil {
-			if !errors.Is(err, ErrAliasTaken) {
-				return Link{}, fmt.Errorf("unexpected store error: %w", err)
-			} else if req.Alias != "" {
-				return Link{}, &AliasError{req.Alias, err}
-			} else {
-				s.nextID++
-				l.ID = s.nextID
-				l.Code = base62.EncodeWidth(s.nextID, 6), nil
+			return Link{}, err
+		}
+		l.Code = code
+
+		created, err := s.store.Create(ctx, l)
+		if err == nil {
+			s.useID()
+			return created, nil
+		}
+		if !errors.Is(err, ErrAliasTaken) {
+			return Link{}, fmt.Errorf("unexpected store error: %w", err)
+		}
+		// Without a generator the code comes from the ID, so a taken code
+		// uses up that ID too.
+		if s.codes == nil {
+			s.nextID++
+			l.ID = s.nextID
+		}
+	}
+	return Link{}, fmt.Errorf("no free code after %d attempts: %w", maxAttempts, ErrAliasTaken)
+}
+
+// nextCode returns a code from the generator, or else the code of the next ID.
+func (s *Service) nextCode() (string, error) {
+	if s.codes == nil {
+		return base62.EncodeWidth(s.nextID, 6), nil
 	}
 	code, err := s.codes.Next()
 	if err != nil {
@@ -142,8 +167,6 @@ func (s *Service) useID() {
 	if s.codes == nil {
 		s.nextID++
 	}
-
-	return Link{}, &AliasError{req.Alias, ErrAliasTaken}
 }
 
 func validateAlias(s string) error {
