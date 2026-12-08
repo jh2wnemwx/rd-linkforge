@@ -16,9 +16,10 @@ import (
 const maxAttempts = 3
 
 // Service is the Shortener over a Store, with an optional Cache in front of
-// it. Shorten and Delete are not safe for concurrent use. Resolve may be
-// called from several goroutines at once, as long as nobody calls Shorten or
-// Delete at the same time and the Store and the Cache allow concurrent reads.
+// it. Resolve, List and Delete may be called from several goroutines at once
+// when the Store and the Cache allow it. Shorten may too when a CodeGenerator
+// is set, because the ID counter is not used then; without one, Shorten is
+// not safe for concurrent use.
 type Service struct {
 	store  Store
 	cache  Cache // nil means no cache
