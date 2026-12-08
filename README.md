@@ -6,13 +6,14 @@ The design is specified in the project TDD; this repository is the skeleton it d
 
 ## Current state
 
-**M1–M6 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
+**M1–M7 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
 
 - **M1–M2:** the base62 codec, the in-memory link store and the `Shortener` service (`link.Service`).
 - **M3:** environment configuration (`config.EnvLoader`), JSON Lines and CSV link files (`internal/linkio`) and the `linkctl` operator CLI.
 - **M4:** in `pkg/`, an LRU cache (`cache.LRU`), a trie for alias autocomplete (`trie.Trie`), a top-K heap (`topk.TopK`) and a short-code generator (`shortid.CodeGenerator`). `link.Service` can take a cache through the `WithCache` option, and `*cache.LRU[string, link.Link]` satisfies it.
 - **M5:** in `internal/click`, the click pipeline (`click.Pipeline`, the `Ingester`) that stores clicks in batches from a worker pool, and the in-memory counters (`click.Counters`, the `Aggregator`) it feeds. `cache.LRU` is now safe for concurrent use. Nothing calls them yet; the tests are the only caller.
 - **M6:** the TCP resolver (`tcp.Server`, the first `transport.Server`), the service binary `linkforged` that serves a `linkctl` database through it with the LRU in front of the store, `linkctl resolve`, and a Docker image.
+- **M7:** PostgreSQL stores for links and users (`internal/store/postgres`), a MongoDB click store (`internal/store/mongodb`), generated codes in `link.Service` (`WithCodeGenerator`, with IDs from the database), and `compose.yaml`. `linkforged` now serves the links of PostgreSQL.
 
 Everything else is still a `Noop*`.
 
@@ -27,7 +28,7 @@ Each file declares exactly one interface alongside its no-op implementation, so 
 - **List** returns an owner's links, cursor-paginated (default 20, max 100 per page).
 - **Delete** removes a link, but only for its owner (`ErrForbidden` otherwise).
 
-`linkforged` serves the links over the TCP resolver; see [TCP resolver and Docker](#tcp-resolver-and-docker).
+With `WithCodeGenerator`, Shorten takes random codes from a generator (`shortid.CodeGenerator`, retrying a taken code up to 3 times) and leaves the ID to the store. `linkforged` serves the links over the TCP resolver; see [TCP resolver and Docker](#tcp-resolver-and-docker).
 
 ## linkctl
 
@@ -87,6 +88,8 @@ go test ./internal/link/...    # just the Shortener
 cd pkg && go test ./...        # the separate pkg/ module isn't covered by the root ./...
 ```
 
+The store tests run against real databases and are skipped without them; see [Databases](#databases).
+
 `make test` runs both modules with `-race`.
 
 ## Complexity
@@ -143,7 +146,7 @@ A cache hit makes no allocations at all, so the redirect hot path adds no work f
 
 ## TCP resolver and Docker
 
-`linkforged -db FILE` loads a database written by `linkctl import` and answers on `LF_TCP_ADDR` (default `:7070`) with one text line per request, at most 4096 bytes:
+`linkforged` serves the links of PostgreSQL and answers on `LF_TCP_ADDR` (default `:7070`) with one text line per request, at most 4096 bytes:
 
 | Request | Answer |
 |---|---|
@@ -153,16 +156,30 @@ A cache hit makes no allocations at all, so the redirect hot path adds no work f
 | anything else | `ERR bad_request`; a line over 4096 bytes gets `ERR line_too_long` and is closed |
 
 ```bash
-go run ./cmd/linkctl import -in urls.txt -db links.jsonl
-docker build -t linkforged .
-docker run --rm -p 7070:7070 -v "$PWD/links.jsonl:/data/links.jsonl:ro" \
-  -e LF_PG_DSN=unused -e LF_MONGO_URI=unused \
-  -e LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
-  linkforged -db /data/links.jsonl
-go run ./cmd/linkctl resolve 000001
+docker compose up -d --build --wait     # PostgreSQL, MongoDB and linkforged; see Databases
+docker compose exec postgres psql -U postgres -d linkforge \
+  -c "insert into links (code, target_url, owner_id) values ('hello1', 'https://go.dev', 'u1')"
+go run ./cmd/linkctl resolve hello1     # https://go.dev
 ```
 
 `docker stop` sends SIGTERM to `linkforged`, which runs as PID 1 thanks to the exec-form `ENTRYPOINT`. The resolver stops accepting, closes idle connections at once, and lets a command in progress finish and send its answer before it closes that connection too. After 15 seconds it gives up and closes everything. It logs `resolver stopped` and exits with 0, well before Docker's 10-second kill.
+
+## Databases
+
+PostgreSQL is the source of truth for **links** and **users**: they are relational, small, and must survive restarts. A unique index, not a check in the code, decides who wins a race for the same code or email. MongoDB keeps the raw **clicks**: many small documents, written in batches and never changed. A TTL index drops them after 90 days, so no cleanup job is needed. The schema is [schema.sql](internal/store/postgres/schema.sql), applied by `postgres.Migrate` at startup.
+
+- `links`: `code` unique (the key of every redirect); `(owner_id, id)` for an owner's pages in ID order.
+- `users`: unique `lower(email)`, so `Ann@x.com` and `ann@x.com` are one account.
+- `clicks` (MongoDB): `(code, ts)` for one link's clicks in a time window; `ts` with a 90-day TTL.
+
+```bash
+docker compose up -d --wait postgres mongo      # just the databases, for the tests
+export LF_TEST_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
+export LF_TEST_MONGO_URI=mongodb://localhost:27017
+go test -race ./...
+docker compose up -d --build --wait             # the whole service, resolver on :7070
+docker compose down -v                          # stop and delete everything
+```
 
 ## Concurrency
 
@@ -175,7 +192,7 @@ go run ./cmd/linkctl resolve 000001
 ## Layout
 
 ```
-cmd/      linkforged        service binary — resolver over a linkctl db M6
+cmd/      linkforged        service binary — resolver over PostgreSQL  M6 / M7
           linkctl           operator CLI   — import, export, config, resolve
 
 pkg/                        reusable libraries — a separate Go module
@@ -191,6 +208,9 @@ internal/                   application code
   link/     Store           link persistence, declared by its consumer M1 / M7
             Shortener       the domain service behind every transport  M2
   store/    Store           in-memory link.Store implementation        M1
+    postgres/ LinkStore     link.Store in PostgreSQL                   M7
+              UserStore     auth.UserStore in PostgreSQL               M7
+    mongodb/  ClickStore    click.Store in MongoDB, 90-day TTL         M7
   base62/                   base62 encode/decode used for link codes   M1
   click/    Ingester        non-blocking submission from the hot path  M5
             Pipeline        Ingester: bounded queue, workers, batches  M5
@@ -207,6 +227,7 @@ internal/                   application code
   observability/Metrics     counters and histograms                    M10
 
 Dockerfile                  multi-stage image of linkforged, non-root  M6
+compose.yaml                PostgreSQL, MongoDB and linkforged         M7
 ```
 
 The `pkg/` tree is a second module so that reusable libraries stay free of any dependency on application code; `go.work` ties the two together for local development.
