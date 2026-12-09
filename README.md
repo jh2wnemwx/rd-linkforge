@@ -6,11 +6,12 @@ The design is specified in the project TDD; this repository is the skeleton it d
 
 ## Current state
 
-**M1–M4 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
+**M1–M5 implemented; the rest is skeleton.** Every seam in the architecture exists as an interface with a Null Object implementation that satisfies it and does nothing; each milestone adds real implementations next to them. So far these are real:
 
 - **M1–M2:** the base62 codec, the in-memory link store and the `Shortener` service (`link.Service`). `linkforged` wires them together as a small demo.
 - **M3:** environment configuration (`config.EnvLoader`), JSON Lines and CSV link files (`internal/linkio`) and the `linkctl` operator CLI.
 - **M4:** in `pkg/`, an LRU cache (`cache.LRU`), a trie for alias autocomplete (`trie.Trie`), a top-K heap (`topk.TopK`) and a short-code generator (`shortid.CodeGenerator`). `link.Service` can take a cache through the `WithCache` option, and `*cache.LRU[string, link.Link]` satisfies it. `linkforged` doesn't use these yet.
+- **M5:** in `internal/click`, the click pipeline (`click.Pipeline`, the `Ingester`) that stores clicks in batches from a worker pool, and the in-memory counters (`click.Counters`, the `Aggregator`) it feeds. `cache.LRU` is now safe for concurrent use. Nothing calls them yet; the tests are the only caller.
 
 Everything else is still a `Noop*`.
 
@@ -142,6 +143,14 @@ ok  	github.com/skskuzan/rd-linkforge/pkg/trie	2.761s
 
 A cache hit makes no allocations at all, so the redirect hot path adds no work for the garbage collector. `WithPrefix` on 10 000 words makes about one allocation per word it returns (each result string) plus a few for growing the result slice, so capping it at 10 results makes it about 19× faster than returning all 277 matches.
 
+## Concurrency
+
+- **Counters** are owned by one goroutine started in `NewCounters`. Nobody else touches the counts: `Add`, `Series` and `Top` send it a function over an unbuffered channel, and queries get the answer back on a reply channel with room for one value. `Close` closes a `done` channel (once) that ends the owner and unblocks every waiting caller.
+- **Pipeline** has one `sync.RWMutex`. It guards the `closed` flag and the closing of the queue, so a send can never hit a closed channel. `Submit` only reads the flag, so it takes the read lock: many redirects can submit at once, and the non-blocking `select` means none of them waits for the queue. `Start` takes the write lock too, so launching workers cannot race with shutting down.
+- **Only `Shutdown` closes the queue**, under the write lock. It is the single sender-side owner.
+- **Shutdown order:** refuse new clicks and close the queue → each worker drains the queue, flushes its last batch to the store and then to the sink, and ends → once all workers have ended, the pipeline context is cancelled. If the caller's deadline comes first, `Shutdown` cancels that context early so that a stuck `Store.Append` returns.
+- `cache.LRU` uses a plain `sync.Mutex`: even `Get` reorders the list, so every method writes.
+
 ## Layout
 
 ```
@@ -163,8 +172,10 @@ internal/                   application code
   store/    Store           in-memory link.Store implementation        M1
   base62/                   base62 encode/decode used for link codes   M1
   click/    Ingester        non-blocking submission from the hot path  M5
+            Pipeline        Ingester: bounded queue, workers, batches  M5
             Store           append-only raw event persistence          M7
             Aggregator      time series and top-N queries              M5
+            Counters        Aggregator owned by a single goroutine     M5
             Publisher       fan-out to live WebSocket subscribers      M9
   auth/     Issuer          access token minting                       M9
             Verifier        token validation for middleware            M9
