@@ -11,6 +11,10 @@ import (
 	"github.com/jh2wnemwx/rd-linkforge/internal/base62"
 )
 
+// Service is the Shortener over a Store, with an optional Cache in front of
+// it. Shorten and Delete are not safe for concurrent use. Resolve may be
+// called from several goroutines at once, as long as nobody calls Shorten or
+// Delete at the same time and the Store and the Cache allow concurrent reads.
 type Service struct {
 	store  Store
 	cache  Cache // nil means no cache

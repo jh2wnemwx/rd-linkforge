@@ -35,10 +35,11 @@ const importOwner = "cli"
 const usage = `usage: linkctl <command> [flags]
 
 commands:
-  import  -in FILE -db FILE     shorten every target of FILE into the database
-  export  -db FILE [-out FILE]  write the links of the database as CSV
-  config                        load and check the configuration from the environment
-  version                       print the version
+  import  -in FILE -db FILE       shorten every target of FILE into the database
+  export  -db FILE [-out FILE]    write the links of the database as CSV
+  config                          load and check the configuration from the environment
+  resolve [-addr HOST:PORT] CODE  ask a running resolver where CODE leads
+  version                         print the version
 `
 
 func main() {
@@ -76,6 +77,8 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		return runExport(args, stdout, stderr)
 	case "config":
 		return runConfig(ctx, args, env, logger, stdout, stderr)
+	case "resolve":
+		return runResolve(ctx, args, stdout, stderr)
 	case "version":
 		return runVersion(args, stdout, stderr)
 	default:

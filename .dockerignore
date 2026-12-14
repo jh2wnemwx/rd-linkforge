@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+.idea
+**/*.jsonl
+**/*.csv
+**/*.out
+**/*.test
+Dockerfile
+.dockerignore
