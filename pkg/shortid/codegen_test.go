@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -145,5 +146,41 @@ func TestEncode(t *testing.T) {
 		if got := encode(n); got != want {
 			t.Errorf("encode(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+func TestCodeGeneratorIsSafeForConcurrentUse(t *testing.T) {
+	// The same random bytes every time: only the counter keeps the codes apart.
+	g := NewCodeGenerator(repeatReader{b: []byte{0xAB, 0xCD, 0xEF}})
+
+	const goroutines, perGoroutine = 16, 1000
+	codes := make(chan string, goroutines*perGoroutine)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perGoroutine {
+				code, err := g.Next()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				codes <- code
+			}
+		}()
+	}
+	wg.Wait()
+	close(codes)
+
+	seen := make(map[string]bool, goroutines*perGoroutine)
+	for code := range codes {
+		if seen[code] {
+			t.Fatalf("code %q was issued twice", code)
+		}
+		seen[code] = true
+	}
+	if len(seen) != goroutines*perGoroutine {
+		t.Errorf("%d codes, want %d", len(seen), goroutines*perGoroutine)
 	}
 }

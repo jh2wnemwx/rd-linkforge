@@ -11,13 +11,19 @@ import (
 	"github.com/jh2wnemwx/rd-linkforge/internal/base62"
 )
 
+// maxAttempts is how many codes Shorten tries before it gives up on a store
+// that keeps answering ErrAliasTaken.
+const maxAttempts = 3
+
 // Service is the Shortener over a Store, with an optional Cache in front of
-// it. Shorten and Delete are not safe for concurrent use. Resolve may be
-// called from several goroutines at once, as long as nobody calls Shorten or
-// Delete at the same time and the Store and the Cache allow concurrent reads.
+// it. Resolve, List and Delete may be called from several goroutines at once
+// when the Store and the Cache allow it. Shorten may too when a CodeGenerator
+// is set, because the ID counter is not used then; without one, Shorten is
+// not safe for concurrent use.
 type Service struct {
 	store  Store
-	cache  Cache // nil means no cache
+	cache  Cache         // nil means no cache
+	codes  CodeGenerator // nil means codes come from the ID counter
 	nextID uint64
 	clock  func() time.Time
 }
@@ -47,6 +53,15 @@ func WithCache(c Cache) Option {
 	}
 }
 
+// WithCodeGenerator makes Shorten take generated codes from g, and leave the
+// ID to the store: a link is created with ID 0 and the store returns it with
+// the ID it assigned.
+func WithCodeGenerator(g CodeGenerator) Option {
+	return func(s *Service) {
+		s.codes = g
+	}
+}
+
 func NewService(store Store, opts ...Option) *Service {
 	s := &Service{
 		store:  store,
@@ -72,7 +87,11 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 		return Link{}, ErrEmptyOwner
 	}
 
-	l, err := New(s.nextID, req.Target)
+	id := s.nextID
+	if s.codes != nil {
+		id = 0 // the store assigns it
+	}
+	l, err := New(id, req.Target)
 	if err != nil {
 		return l, err
 	}
@@ -93,32 +112,61 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 
 	if req.Alias != "" {
 		l.Code = req.Alias
-	} else {
-		l.Code = base62.EncodeWidth(s.nextID, 6)
+		created, err := s.store.Create(ctx, l)
+		if errors.Is(err, ErrAliasTaken) {
+			return Link{}, &AliasError{req.Alias, err}
+		}
+		if err != nil {
+			return Link{}, fmt.Errorf("unexpected store error: %w", err)
+		}
+		s.useID()
+		return created, nil
 	}
-
-	maxAttempts := 3
 
 	for range maxAttempts {
-		link, err := s.store.Create(ctx, l)
+		code, err := s.nextCode()
 		if err != nil {
-			if !errors.Is(err, ErrAliasTaken) {
-				return Link{}, fmt.Errorf("unexpected store error: %w", err)
-			} else if req.Alias != "" {
-				return Link{}, &AliasError{req.Alias, err}
-			} else {
-				s.nextID++
-				l.ID = s.nextID
-				l.Code = base62.EncodeWidth(s.nextID, 6)
-				continue
-			}
+			return Link{}, err
 		}
+		l.Code = code
 
-		s.nextID++
-		return link, nil
+		created, err := s.store.Create(ctx, l)
+		if err == nil {
+			s.useID()
+			return created, nil
+		}
+		if !errors.Is(err, ErrAliasTaken) {
+			return Link{}, fmt.Errorf("unexpected store error: %w", err)
+		}
+		// Without a generator the code comes from the ID, so a taken code
+		// uses up that ID too.
+		if s.codes == nil {
+			s.nextID++
+			l.ID = s.nextID
+		}
 	}
+	return Link{}, fmt.Errorf("no free code after %d attempts: %w", maxAttempts, ErrAliasTaken)
+}
 
-	return Link{}, &AliasError{req.Alias, ErrAliasTaken}
+// nextCode returns a code from the generator, or else the code of the next ID.
+func (s *Service) nextCode() (string, error) {
+	if s.codes == nil {
+		return base62.EncodeWidth(s.nextID, 6), nil
+	}
+	code, err := s.codes.Next()
+	if err != nil {
+		return "", fmt.Errorf("generate code: %w", err)
+	}
+	return code, nil
+}
+
+// useID moves the ID counter on after an ID was used. With a generator the
+// store assigns IDs, and the counter is not touched, so that Shorten stays
+// safe for concurrent use.
+func (s *Service) useID() {
+	if s.codes == nil {
+		s.nextID++
+	}
 }
 
 func validateAlias(s string) error {

@@ -1,9 +1,10 @@
 // Command linkforged is the Linkforge service. For now it serves the links of
-// a database file written by "linkctl import" over the TCP resolver.
+// PostgreSQL over the TCP resolver.
 package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,13 +15,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/jh2wnemwx/rd-linkforge/internal/config"
 	"github.com/jh2wnemwx/rd-linkforge/internal/link"
-	"github.com/jh2wnemwx/rd-linkforge/internal/linkio"
-	"github.com/jh2wnemwx/rd-linkforge/internal/store"
+	"github.com/jh2wnemwx/rd-linkforge/internal/store/postgres"
 	"github.com/jh2wnemwx/rd-linkforge/internal/transport"
 	"github.com/jh2wnemwx/rd-linkforge/internal/transport/tcp"
 	"github.com/skskuzan/rd-linkforge/pkg/cache"
+	"github.com/skskuzan/rd-linkforge/pkg/shortid"
 )
 
 // Exit codes.
@@ -34,7 +37,7 @@ const (
 // stop signal.
 const shutdownTimeout = 15 * time.Second
 
-const usage = "usage: linkforged -db FILE\n"
+const usage = "usage: linkforged\n"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -51,7 +54,6 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		fmt.Fprint(stderr, usage)
 		flags.PrintDefaults()
 	}
-	db := flags.String("db", "", "database file (JSON Lines) written by linkctl import (required)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -60,11 +62,6 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 	}
 	if flags.NArg() > 0 {
 		fmt.Fprintf(stderr, "linkforged: unexpected argument %q\n", flags.Arg(0))
-		flags.Usage()
-		return exitUsage
-	}
-	if *db == "" {
-		fmt.Fprintln(stderr, "linkforged: flag -db is required")
 		flags.Usage()
 		return exitUsage
 	}
@@ -83,20 +80,22 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		return exitFailure
 	}
 
-	st, loaded, err := loadStore(ctx, *db)
+	pool, err := connect(ctx, cfg.PGDSN)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitFailure
 	}
+	defer pool.Close()
 
 	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
 	if err != nil {
 		fmt.Fprintf(stderr, "create cache: %v\n", err)
 		return exitFailure
 	}
-	// Only Resolve is called from here on, and it only reads the store, so
-	// the connections may share the service.
-	svc := link.NewService(st, link.WithCache(lru))
+	svc := link.NewService(postgres.NewLinkStore(pool),
+		link.WithCache(lru),
+		link.WithCodeGenerator(shortid.NewCodeGenerator(rand.Reader)),
+	)
 
 	var srv transport.Server = tcp.NewServer(cfg.TCPAddr, svc, tcp.WithLogger(logger))
 	// The stop signal cancels ctx, but the commands in progress must still
@@ -106,7 +105,7 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		fmt.Fprintf(stderr, "start resolver: %v\n", err)
 		return exitFailure
 	}
-	logger.Info("resolver started", "addr", srv.Addr(), "links", loaded)
+	logger.Info("resolver started", "addr", srv.Addr())
 
 	<-ctx.Done()
 
@@ -120,19 +119,22 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 	return exitOK
 }
 
-// loadStore reads the database file into a new store and returns how many
-// links it holds.
-func loadStore(ctx context.Context, path string) (*store.Store, int, error) {
-	links, err := linkio.LoadFile(path)
+// connect opens a pool to PostgreSQL, checks that it answers and applies the
+// schema. The DSN carries the password, so no message repeats it.
+func connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		return nil, 0, fmt.Errorf("load database: %w", err)
+		// pgx's parse error quotes the DSN (with the password masked), so
+		// only the kind of failure is reported.
+		return nil, fmt.Errorf("connect to postgres: LF_PG_DSN: %w", config.ErrInvalid)
 	}
-
-	st := store.New()
-	for _, l := range links {
-		if _, err := st.Create(ctx, l); err != nil {
-			return nil, 0, fmt.Errorf("restore link %d (%s): %w", l.ID, l.Code, err)
-		}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
-	return st, len(links), nil
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return pool, nil
 }
